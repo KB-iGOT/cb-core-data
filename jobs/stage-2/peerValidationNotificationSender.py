@@ -127,7 +127,9 @@ class PeerValidationNotificationSender:
                         (form_id, last_processed_date, data_generated_at)
                     VALUES (%s, %s, NOW())
                     ON CONFLICT (form_id) DO UPDATE
-                    SET last_processed_date = EXCLUDED.last_processed_date,
+                    SET last_processed_date = GREATEST(
+                            {self.config.dwpeerValidationFormStateTable}.last_processed_date,
+                            EXCLUDED.last_processed_date),
                         data_generated_at = NOW()
                 """, (row.form_id, row.last_processed_date))
             conn.commit()
@@ -275,7 +277,7 @@ def main():
         .appName("Peer Validation Notification Sender Model") \
         .config("spark.sql.shuffle.partitions", "200") \
         .config("spark.executor.memory", "18g") \
-        .config("spark.driver.memory", "18g") \
+        .config("spark.driver.memory", "60g") \
         .config("spark.driver.maxResultSize", "3g") \
         .config("spark.executor.memoryFraction", "0.7") \
         .config("spark.storage.memoryFraction", "0.2") \

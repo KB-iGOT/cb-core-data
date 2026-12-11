@@ -1,61 +1,82 @@
 import findspark
 findspark.init()
 
-import time
 from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.window import Window
-from pyspark.sql.functions import (array, col, concat, concat_ws, current_timestamp, date_format, date_add, explode_outer, md5, struct, to_date,lit, date_sub, from_unixtime,when, to_json)
+from pyspark.sql.functions import (array, col, concat, concat_ws, current_date, current_timestamp,
+                                   date_format, date_sub, date_add, greatest, least, get_json_object,
+                                   lit, md5, row_number, struct, to_date, to_json, when,
+                                   from_unixtime, coalesce)
 from datetime import datetime
 import sys
 import os
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
-# Reusable imports from userReport structure
 from constants.ParquetFileConstants import ParquetFileConstants
-from dfutil.utils import utils
 from jobs.default_config import create_config
 from jobs.config import get_environment_config
+
 
 class PeerValidationEligibleUsers:
     def __init__(self, spark: SparkSession, config):
         self.spark = spark
         self.config = config
-        self.class_name = "org.ekstep.analytics.dashboard.report.PeerValidationEligibleUsers"
 
-    def name(self):
-        return "PeerValidationEligibleUsers"
-    
-    @staticmethod
-    def get_date():
-        return datetime.now().strftime("%Y-%m-%d")
-    
     def read_postgres_table(self, table: str) -> "DataFrame":
-        """Read data from PostgreSQL table"""
         postgres_url = f"jdbc:postgresql://{self.config.dwPostgresHost}/{self.config.dwPostgresSchema}"
-
         return self.spark.read \
             .format("jdbc") \
             .option("url", postgres_url) \
             .option("dbtable", table) \
-            .option("user", self.config.dwPostgresUsername,) \
+            .option("user", self.config.dwPostgresUsername) \
             .option("password", self.config.dwPostgresCredential) \
             .option("driver", "org.postgresql.Driver") \
             .load()
-    
-    def write_postgres_table(self, df, table: str, mode: str = "overwrite"):
-            postgres_url = f"jdbc:postgresql://{self.config.dwPostgresHost}/{self.config.dwPostgresSchema}?stringtype=unspecified"
-            df.write \
-                .format("jdbc") \
-                .option("url", postgres_url) \
-                .option("dbtable", table) \
-                .option("user", self.config.dwPostgresUsername) \
-                .option("password", self.config.dwPostgresCredential) \
-                .option("driver", "org.postgresql.Driver") \
-                .mode(mode) \
-                .save()
-    
-    
+
+    def write_postgres_table(self, df, table: str, mode: str = "append"):
+        postgres_url = f"jdbc:postgresql://{self.config.dwPostgresHost}/{self.config.dwPostgresSchema}?stringtype=unspecified"
+        df.write \
+            .format("jdbc") \
+            .option("url", postgres_url) \
+            .option("dbtable", table) \
+            .option("user", self.config.dwPostgresUsername) \
+            .option("password", self.config.dwPostgresCredential) \
+            .option("driver", "org.postgresql.Driver") \
+            .mode(mode) \
+            .save()
+
+    def read_form_postgres_table(self) -> "DataFrame":
+        formPostgresUrl = f"jdbc:postgresql://{self.config.appPostgresHost}/form"
+        raw = self.spark.read \
+            .format("jdbc") \
+            .option("url", formPostgresUrl) \
+            .option("dbtable", self.config.dwPeerValidationFormTable) \
+            .option("user", self.config.dwPostgresUsername) \
+            .option("password", self.config.dwPostgresCredential) \
+            .option("driver", "org.postgresql.Driver") \
+            .load() \
+            .filter((col("contexttype") == "peerValidationSurvey") & (col("status") == "Active"))
+
+        # keep the latest version per (form, org)
+        w = Window.partitionBy("formid", "orgid").orderBy(col("version").desc())
+        raw = raw.withColumn("_rn", row_number().over(w)).filter(col("_rn") == 1).drop("_rn")
+
+        ap = col("additionalproperties").cast("string")
+        return raw.select(
+            col("formid").alias("form_id"),
+            col("title"),
+            col("createdBy"),
+            from_unixtime(col("enddate") / 1000).cast("timestamp").alias("endDate"),
+            from_unixtime(col("createdat") / 1000).cast("timestamp").alias("createdDate"),
+            coalesce(col("courseid"), get_json_object(ap, "$.identifier")).alias("course_id"),
+            get_json_object(ap, "$.triggerAfter").cast("int").alias("min_trigger_days"),
+            get_json_object(ap, "$.completionLookBack").cast("int").alias("max_trigger_days"),
+            get_json_object(ap, "$.thumbnail").alias("thumbnail"),
+            get_json_object(ap, "$.isSpvCreated").cast("boolean").alias("is_spv_created"),
+            col("orgid").alias("form_org_id"),
+        )
+
     def load_parquet_data(self):
         enrolmentDF = self.spark.read.parquet(ParquetFileConstants.ENROLMENT_COMPUTED_PARQUET_FILE).select(
             col("userID").alias("user_id"),
@@ -71,40 +92,52 @@ class PeerValidationEligibleUsers:
             "firstCompletedOn_date",
             to_date(date_format(col("firstCompletedOn"), ParquetFileConstants.DATE_TIME_FORMAT))
         )
+        # one completion per (user, course)
+        w = Window.partitionBy("user_id", "course_id").orderBy(col("firstCompletedOn_date").asc())
+        enrolmentDF = enrolmentDF.withColumn("_rn", row_number().over(w)).filter(col("_rn") == 1).drop("_rn")
+
         userOrgDF = self.spark.read.parquet(ParquetFileConstants.USER_ORG_COMPUTED_FILE).select(
             col("userID").alias("user_id"),
             col("userOrgID"),
             col("fullName")
-        )
+        ).dropDuplicates(["user_id"])
         courseDetailsDF = self.spark.read.parquet(ParquetFileConstants.CONTENT_COMPUTED_PARQUET_FILE).select(
             col("courseID").alias("course_id"),
             col("courseName").alias("course_name")
-        )
+        ).dropDuplicates(["course_id"])
         return enrolmentDF, userOrgDF, courseDetailsDF
-    
-    def filter_forms_by_state(self, forms: DataFrame, formHistoryDF: DataFrame) -> DataFrame:
+
+    def filter_forms(self, forms: DataFrame, formHistoryDF: DataFrame) -> DataFrame:
+        """Keep forms that have not ended. No dependence on last_processed_date here."""
         return forms.join(formHistoryDF, on="form_id", how="left") \
             .withColumn("published_date", col("createdDate").cast("date")) \
-            .filter(
-                (col("last_processed_date").isNull()) |
-                (date_sub(col("endDate"), col("min_trigger_days")) > col("last_processed_date"))
-            )
-    
-    def expand_forms(self, formsDF: DataFrame) -> DataFrame:
-        return formsDF \
-        .withColumn("org", explode_outer(col("createdFor"))) \
-        .withColumn("form_org_id", col("org.orgId")) \
-        .drop("org")
-    
+            .filter(to_date(col("endDate")) >= current_date())
+
     def add_trigger_windows(self, df: DataFrame) -> DataFrame:
-        return df.withColumn('first_trigger_start', when(col('last_processed_date').isNull(), date_sub(col("published_date"), col("max_trigger_days"))) \
-                                    .otherwise(date_add(col("last_processed_date"), 1))) \
-                .withColumn('first_trigger_end', when(col('last_processed_date').isNull(), date_sub(col("published_date"), col("min_trigger_days"))) \
-                                    .otherwise(date_add(col("last_processed_date"), 1)))
-    
-    def compute_eligible_users(self, formsDF: DataFrame, enrolmentDF: DataFrame, userOrgDF: DataFrame, courseDetailsDF: DataFrame) -> DataFrame:
-        return  enrolmentDF.join(userOrgDF.alias("org"), on="user_id", how="left") \
-                .join(formsDF.alias("forms"), on="course_id", how="inner") \
+        """
+        First run (no last_processed_date):
+            start = published - max_trigger_days, end = published - min_trigger_days
+        Later runs:
+            start = max(last_processed_date + 1, today - max_trigger_days)
+            end   = min(today - min_trigger_days, endDate - min_trigger_days)
+        """
+        today_minus_min = date_sub(current_date(), col("min_trigger_days"))
+        today_minus_max = date_sub(current_date(), col("max_trigger_days"))
+        end_cap = date_sub(to_date(col("endDate")), col("min_trigger_days"))
+
+        return df \
+            .withColumn("first_trigger_start",
+                        when(col("last_processed_date").isNull(),
+                             date_sub(col("published_date"), col("max_trigger_days")))
+                        .otherwise(greatest(date_add(col("last_processed_date"), 1), today_minus_max))) \
+            .withColumn("first_trigger_end",
+                        when(col("last_processed_date").isNull(),
+                             date_sub(col("published_date"), col("min_trigger_days")))
+                        .otherwise(least(today_minus_min, end_cap)))
+
+    def compute_eligible_users(self, formsDF, enrolmentDF, userOrgDF, courseDetailsDF) -> DataFrame:
+        return enrolmentDF.join(userOrgDF.alias("org"), on="user_id", how="left") \
+            .join(formsDF.alias("forms"), on="course_id", how="inner") \
             .join(courseDetailsDF.alias("course"), on="course_id", how="left") \
             .filter(
                 (
@@ -114,159 +147,140 @@ class PeerValidationEligibleUsers:
                         (col("org.userOrgID") == col("forms.form_org_id"))
                     )
                 ) &
-                (col("firstCompletedOn_date").between(col("forms.first_trigger_start"), col("forms.first_trigger_end")))
+                (col("firstCompletedOn_date").between(col("forms.first_trigger_start"),
+                                                      col("forms.first_trigger_end")))
             ) \
             .withColumn("notification_id", md5(concat_ws("_", col("user_id"), col("form_id"))))
-            
-    
-    def process_data(self,output_path):
-        try:
-            print("Step 1: Loading Forms State Data...")
-            notification_queue = self.read_postgres_table(self.config.dwpeerValidationNotificationQueue).select(col("notification_id"))
-            formHistoryDF = self.read_postgres_table(self.config.dwpeerValidationFormStateTable)
-            print("✅ Step 1 Complete")
-            print("Step 2: Loading Forms Data from Elasticsearch...")
-            context_type = ["peerValidationSurvey"]
-            fields = ["formId","contextType","title","version", "status", "createdBy", "additionalProperties","createdFor","endDate","createdDate"]
-            query = {"bool": {"must": [{"match": {"contextType": pc}} for pc in context_type]}}
 
-            formsDF = utils.read_elasticsearch_data_scroll(
-                self.spark,
-                self.config.sparkIGotElasticsearchConnectionHost,
-                self.config.sparkElasticsearchConnectionPort,
-                self.config.peerValidationFormIndex,
-                fields = fields,
-                query = query
-            )
-            formsDF = formsDF.withColumn("endDate",from_unixtime(col("endDate")/1000).cast("timestamp")) \
-                .withColumn("createdDate",from_unixtime(col("createdDate")/1000).cast("timestamp")) \
-                    .filter(col("status") == "Active") \
-            .select(
-                col("formId").alias("form_id"),
-                "title",
-                "createdBy",
-                "createdFor",
-                "endDate",
-                "createdDate",
-                col("additionalProperties.identifier").alias("course_id"),
-                col("additionalProperties.triggerAfter").cast("int").alias("min_trigger_days"),
-                col("additionalProperties.completionLookBack").cast("int").alias("max_trigger_days"),
-                col("additionalProperties.thumbnail").alias("thumbnail"),
-                col("additionalProperties.isSpvCreated").alias("is_spv_created")
-            )
+    def process_data(self):
+        try:
+            print("Step 1: Loading queue and form state...")
+            notification_queue = self.read_postgres_table(self.config.dwpeerValidationNotificationQueue) \
+                .select("notification_id")
+            formHistoryDF = self.read_postgres_table(self.config.dwpeerValidationFormStateTable) \
+                .select("form_id", "last_processed_date")
+            print("✅ Step 1 Complete")
+
+            print("Step 2: Loading forms from Postgres...")
+            formsDF = self.read_form_postgres_table()
             enrolmentDF, userOrgDF, courseDetailsDF = self.load_parquet_data()
             print("✅ Step 2 Complete")
-            print("Step 3: Joining Forms with History and Filtering Eligible Forms...")
-            formsDF = self.filter_forms_by_state(formsDF, formHistoryDF)
-            print("✅ Step 3 Complete")
-            print("Step 4: Splitting Forms into SPV and MDO and Unifying...")
-            peervalidationForms = self.expand_forms(formsDF)
-            print("✅ Step 4 Complete")
-            print("Step 5: Calculating Trigger Windows for Eligible Forms...")
-            peervalidationForms = self.add_trigger_windows(peervalidationForms)
-            print("✅ Step 5 Complete")
-            print("Step 6: Filtering Eligible Users...")
-            eligibleUsersDF = self.compute_eligible_users(peervalidationForms,enrolmentDF,userOrgDF,courseDetailsDF)
-            print("✅ Step 6 Complete")
-            print("Step 7: Removing Already Notified Users from Eligible Users...")
-            eligibleUsersDF = eligibleUsersDF.join(notification_queue, on="notification_id", how="left_anti")
-            print("✅ Step 7 Complete")
-            count = eligibleUsersDF.count()
-            if count > 0:
-                print("Step 8: Building Notification Payload and Saving to DB...")
-                eligibleUsersDF = eligibleUsersDF.withColumn(
-                    "payload",
-                    to_json(
-                        struct(
-                            col("user_id"),
-                            lit("IN_APP").alias("type"),
-                            lit("PEER_VALIDATION").alias("category"),
-                            lit("PEER_VALIDATION").alias("sub_type"),
-                            lit("SYSTEM_CREATED").alias("source"),
-                            lit("PEER_EVALUATION_ASSIGNED").alias("sub_category"),
-                            struct(
-                                array(
-                                    struct(
-                                        col("form_id").alias("formId"),
-                                        col("course_id").alias("contextId"),
-                                        col("course_name").alias("courseName"),
-                                        lit(False).alias("isSurveySubmitted"),
-                                        date_format(col("firstCompletedOn_date"), "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").alias("completionDate"),
-                                        col("createdBy").alias("surveyCreatedById"),
-                                        col("title").alias("surveyName"),
-                                        date_format(col("endDate"), "yyyy-MM-dd'T'HH:mm:ss'Z'").alias("surveyEndDate"),
-                                        col("fullName").alias("learnerName"),
-                                        col("form_org_id").alias("contextOrgId"),
-                                        col("thumbnail")
-                                    )
-                                ).alias("data"),
-                                concat(lit("Peer validation survey is now available for '"), col("course_name"), lit("'.")).alias("body")
-                            ).alias("message")
-                        )
-                    )
-                ) \
-                    .withColumn("status", lit("PENDING")) \
-                    .withColumn("error_message", lit(None)) \
-                    .withColumn("created_at", current_timestamp()) \
-                    .withColumn("updated_at", current_timestamp()) \
-                    .withColumn("first_trigger_end", col("first_trigger_end")) \
-                    .select(
-                    col("notification_id").cast("string"),
-                    col("user_id").cast("string"),
-                    lit("PEER_VALIDATION").alias("event_type").cast("string"),
-                    col("form_id").cast("string"),
-                    col("course_id").cast("string"),
-                    col("course_name").cast("string"),
-                    col("firstCompletedOn_date").alias("first_completed_on").cast("timestamp"),
-                    col("status").cast("string"),
-                    col("error_message").cast("string"),
-                    col("payload").cast("string"),
-                    col("first_trigger_end").cast("timestamp"),
-                    col("created_at").cast("timestamp"),
-                    col("updated_at").cast("timestamp")
-                )
 
-                print(f"Step 8 Complete - {count} notifications inserted into queue.")
-                self.write_postgres_table(eligibleUsersDF, self.config.dwpeerValidationNotificationQueue, mode="append")
-            else:
-                print("Step 8 Skipped - No eligible users found for notification.")
+            print("Step 3: Dropping ended forms...")
+            formsDF = self.filter_forms(formsDF, formHistoryDF)
+            print("✅ Step 3 Complete")
+
+            print("Step 4: Calculating trigger windows...")
+            forms = self.add_trigger_windows(formsDF)
+            forms.select("form_id", "last_processed_date", "first_trigger_start",
+                         "first_trigger_end", "endDate").show(100, truncate=False)
+            print("✅ Step 4 Complete")
+
+            print("Step 5: Filtering eligible users...")
+            eligibleUsersDF = self.compute_eligible_users(forms, enrolmentDF, userOrgDF, courseDetailsDF)
+            print("✅ Step 5 Complete")
+
+            print("Step 6: Removing already notified users...")
+            eligibleUsersDF = eligibleUsersDF.join(notification_queue, on="notification_id", how="left_anti") \
+                .dropDuplicates(["notification_id"]).cache()
+            print("✅ Step 6 Complete")
+
+            print("[COUNT] Eligible (not yet queued) per form:")
+            eligibleUsersDF.groupBy("form_id").count().orderBy("form_id").show(200, truncate=False)
+            count = eligibleUsersDF.count()
+            print(f"[COUNT] Total: {count}")
+
+            if count == 0:
+                print("Step 7 Skipped - No eligible users found for notification.")
+                return
+
+            print("Step 7: Building payload and saving to queue...")
+            queueDF = eligibleUsersDF.withColumn(
+                "payload",
+                to_json(
+                    struct(
+                        col("user_id"),
+                        lit("IN_APP").alias("type"),
+                        lit("PEER_VALIDATION").alias("category"),
+                        lit("PEER_VALIDATION").alias("sub_type"),
+                        lit("SYSTEM_CREATED").alias("source"),
+                        lit("PEER_EVALUATION_ASSIGNED").alias("sub_category"),
+                        struct(
+                            array(
+                                struct(
+                                    col("form_id").alias("formId"),
+                                    col("course_id").alias("contextId"),
+                                    col("course_name").alias("courseName"),
+                                    lit(False).alias("isSurveySubmitted"),
+                                    date_format(col("firstCompletedOn_date"), "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").alias("completionDate"),
+                                    col("createdBy").alias("surveyCreatedById"),
+                                    col("title").alias("surveyName"),
+                                    date_format(col("endDate"), "yyyy-MM-dd'T'HH:mm:ss'Z'").alias("surveyEndDate"),
+                                    col("fullName").alias("learnerName"),
+                                    col("form_org_id").alias("contextOrgId"),
+                                    col("thumbnail")
+                                )
+                            ).alias("data"),
+                            concat(lit("Peer validation survey is now available for '"),
+                                   col("course_name"), lit("'.")).alias("body")
+                        ).alias("message")
+                    )
+                )
+            ).withColumn("status", lit("PENDING")) \
+             .withColumn("error_message", lit(None).cast("string")) \
+             .withColumn("created_at", current_timestamp()) \
+             .withColumn("updated_at", current_timestamp()) \
+             .select(
+                col("notification_id").cast("string"),
+                col("user_id").cast("string"),
+                lit("PEER_VALIDATION").alias("event_type").cast("string"),
+                col("form_id").cast("string"),
+                col("course_id").cast("string"),
+                col("course_name").cast("string"),
+                col("firstCompletedOn_date").alias("first_completed_on").cast("timestamp"),
+                col("status").cast("string"),
+                col("error_message").cast("string"),
+                col("payload").cast("string"),
+                col("first_trigger_end").cast("timestamp"),
+                col("created_at").cast("timestamp"),
+                col("updated_at").cast("timestamp")
+            )
+            self.write_postgres_table(queueDF, self.config.dwpeerValidationNotificationQueue, mode="append")
+            print(f"✅ Step 7 Complete - {count} notifications inserted into queue.")
+            eligibleUsersDF.unpersist()
 
         except Exception as e:
             print(f"❌ Error: {str(e)}")
             raise
 
+
 def main():
     os.environ[
         'PYSPARK_SUBMIT_ARGS'] = '--packages com.datastax.spark:spark-cassandra-connector_2.12:3.4.1,org.elasticsearch:elasticsearch-spark-30_2.12:8.11.0,org.postgresql:postgresql:42.6.0 pyspark-shell'
 
-    # Initialize Spark Session with optimized settings for caching
     spark = SparkSession.builder \
         .appName("Peer Validation Eligible Users Model") \
         .config("spark.sql.shuffle.partitions", "200") \
         .config("spark.executor.memory", "18g") \
-        .config("spark.driver.memory", "18g") \
+        .config("spark.driver.memory", "60g") \
         .config("spark.driver.maxResultSize", "3g") \
-        .config("spark.executor.memoryFraction", "0.7") \
-        .config("spark.storage.memoryFraction", "0.2") \
-        .config("spark.storage.unrollFraction", "0.1") \
         .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer") \
         .config("spark.sql.adaptive.enabled", "true") \
         .config("spark.sql.adaptive.coalescePartitions.enabled", "true") \
         .config("spark.sql.legacy.timeParserPolicy", "LEGACY") \
         .getOrCreate()
-    # Create model instance
+
     start_time = datetime.now()
-    print(f"[START] Peer Validation Eligible Users processing started at: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"[START] Peer Validation Eligible Users started at: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     config_dict = get_environment_config()
     config = create_config(config_dict)
-    output_path = getattr(config, 'baseCachePath', '/home/analytics/pyspark/data-res/pq_files/cache_pq/')
-    model = PeerValidationEligibleUsers(spark,config)
-    model.process_data(output_path)
+    model = PeerValidationEligibleUsers(spark, config)
+    model.process_data()
     end_time = datetime.now()
-    duration = end_time - start_time
-    print(f"[END] Peer Validation Eligible Users completed at: {end_time.strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"[INFO] Total duration: {duration}")
+    print(f"[END] Completed at: {end_time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"[INFO] Total duration: {end_time - start_time}")
     spark.stop()
+
 
 if __name__ == "__main__":
     main()
