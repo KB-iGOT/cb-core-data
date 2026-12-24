@@ -190,7 +190,8 @@ class ACBPModel:
                 .select(
                 "orgID", "acbpCreatedBy", "acbpID", "cbPlanName", "isapar",
                 "assignmentType", "assignmentTypeInfo", "courseID",
-                "allocatedOn", "completionDueDate", "acbpStatus", "planyear", "plantype", "isACBPMandatory"
+                "allocatedOn", "completionDueDate", "acbpStatus", "planyear", "plantype", "isACBPMandatory",
+                "calinkedid"  # plan-level, already in acbp-select (from Cassandra); no join needed
             ) \
                 .withColumn("data_last_generated_on", currentDateTime) \
                 .select(
@@ -208,7 +209,8 @@ class ACBPModel:
                 col("isapar"),
                 col("planyear").alias("plan_year"),
                 col("plantype").alias("plan_type"),
-                col("data_last_generated_on")
+                col("data_last_generated_on"),
+                col("calinkedid").alias("ca_linked_id")
             ) \
                 .dropDuplicates() \
                 .orderBy("org_id", "created_by", "plan_name")

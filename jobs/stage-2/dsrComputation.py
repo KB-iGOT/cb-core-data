@@ -304,6 +304,36 @@ class DSRComputationModel:
             liveCoursesDF.unpersist()
 
             # ------------------------------------------------------------------ #
+            # Total learning hours — every enrolment row (all users) with
+            # certificate_generated = 'Yes' on content of type Course / Moderated
+            # Course adds that content's duration once. So a course completed by
+            # 3 users adds its duration 3 times.
+            # ------------------------------------------------------------------ #
+            certifiedEnrolmentsDF = contentEnrolmentDataDF.filter(length(col("certificateID")) > 5)
+
+            # one row per content: the content warehouse can hold several rows per content_id (one per batch),
+            # which would otherwise add the same completion more than once
+            courseDurationDF = contentDF \
+                .filter(col("content_type").isin("Course", "Moderated Course")) \
+                .select("content_id", "content_duration") \
+                .dropDuplicates(["content_id"])
+
+            durParts = split(col("content_duration"), ":")
+            total_learning_hours = certifiedEnrolmentsDF.select("content_id") \
+                .join(courseDurationDF, ["content_id"], "inner") \
+                .withColumn("duration_seconds",
+                            durParts[0].cast("long") * 3600 +
+                            durParts[1].cast("long") * 60 +
+                            durParts[2].cast("long")) \
+                .agg(F.round(F.sum("duration_seconds") / 3600).cast("long").alias("total_learning_hours")) \
+                .first()["total_learning_hours"]
+            total_learning_hours = safe_int(total_learning_hours)
+            Redis.update("dashboard_total_learning_hours", str(total_learning_hours), conf=config)
+            Redis.update("dashboard_total_learning_hours_updated_format", format_count(total_learning_hours), conf=config)
+            print(f"[INFO] Total learning hours (certified Course completions): {total_learning_hours}")
+
+
+            # ------------------------------------------------------------------ #
             # Hardcoded constants — written to Redis so Ansible just fetches them
             # ------------------------------------------------------------------ #
             Redis.update("dashboard_central_ministries_count", str(CENTRAL_MINISTRIES_COUNT), conf=config)
@@ -385,6 +415,13 @@ class DSRComputationModel:
             #Redis.update("dashboard_user_loggedin_yesterday_count", str(user_loggedin_yesterday_count), conf=config)
             Redis.update("dashboard_user_loggedin_yesterday_count_updated_format", format_count(user_loggedin_yesterday_count), conf=config)
 
+            # ------------------------------------------------------------------ #
+            # Combined completions (content + events) — single source for DSR and landing page
+            # ------------------------------------------------------------------ #
+            total_combined_completions = total_content_completions + total_event_completions
+            Redis.update("dashboard_total_completed_count", str(total_combined_completions), conf=config)
+            Redis.update("dashboard_total_completed_count_updated_format", format_count(total_combined_completions), conf=config)
+            print(f"[INFO] Combined completions (content + events): {total_combined_completions}")
             volunteerUserIdsDF.unpersist()
             run_date = datetime.strptime(self.get_date(), "%Y-%m-%d").date()
 
