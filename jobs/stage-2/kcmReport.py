@@ -20,27 +20,27 @@ class KCMModel:
     """
     Python implementation of KCM (Knowledge and Competency Management) Model
     """
-    
+
     def __init__(self):
         self.class_name = "org.ekstep.analytics.dashboard.report.kcm.KCMModel"
-        
+
     def name(self):
         return "KCMModel"
-    
+
     @staticmethod
     def get_date():
         """Get current date in required format"""
         return datetime.now().strftime("%Y-%m-%d")
-    
+
     @staticmethod
     def current_date_time():
         """Get current datetime in required format"""
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
+
     def process_data(self, spark,config):
         """
         Process KCM data
-        
+
         Args:
             spark: SparkSession
         """
@@ -55,12 +55,12 @@ class KCMModel:
                 .filter(F.col("category").isin(categories))\
                 .where("courseStatus IN ('Live', 'Retired')")\
                 .select("courseID", "competencyAreaRefId", "competencyThemeRefId", "competencySubThemeRefId", "courseName")
-            
+
             schema = initial_df.schema
             competency_area_type = None
             competency_theme_type = None
             competency_sub_theme_type = None
-            
+
             for field in schema.fields:
                 if field.name == "competencyAreaRefId":
                     competency_area_type = field.dataType
@@ -68,7 +68,7 @@ class KCMModel:
                     competency_theme_type = field.dataType
                 elif field.name == "competencySubThemeRefId":
                     competency_sub_theme_type = field.dataType
-            
+
             # If columns are already arrays, use them directly. If strings, parse them.
             if isinstance(competency_area_type, ArrayType):
                 print("Columns are already arrays - using them directly")
@@ -84,60 +84,81 @@ class KCMModel:
                 def parse_array_string(col_name):
                     """Convert string like '[item1, item2]' back to array"""
                     return F.when(
-                        (F.col(col_name).isNotNull()) & 
-                        (F.col(col_name) != "") & 
-                        (F.col(col_name) != "null") & 
+                        (F.col(col_name).isNotNull()) &
+                        (F.col(col_name) != "") &
+                        (F.col(col_name) != "null") &
                         (F.col(col_name) != "[]"),
                         F.split(
                             F.regexp_replace(
                                 F.regexp_replace(F.col(col_name), r"^\[|\]$", ""),  # Remove [ ]
                                 r"\s*,\s*", ","  # Clean up spaces around commas
-                            ), 
+                            ),
                             ","
                         )
                     ).otherwise(F.array())
-                
+
                 # Convert the string fields back to arrays
                 cbp_details = initial_df.select(
                     F.col("courseID"),
                     parse_array_string("competencyAreaRefId").alias("competencyAreaRefId"),
-                    parse_array_string("competencyThemeRefId").alias("competencyThemeRefId"), 
+                    parse_array_string("competencyThemeRefId").alias("competencyThemeRefId"),
                     parse_array_string("competencySubThemeRefId").alias("competencySubThemeRefId"),
                     F.col("courseName")
                 )
 
+            # External content: competencies_v6 only (precomputed in preComputeExternalContentDataFrame).
+            # Content without v6 has empty arrays and still gets a row with no competencies.
+            str_array = "array<string>"
+            external_cbp = spark.read.parquet(ParquetFileConstants.EXTERNAL_CONTENT_COMPUTED_PARQUET_FILE) \
+                .select(
+                    F.col("content_id").alias("courseID"),
+                    F.coalesce(F.col("competencyAreaRefId").cast(str_array), F.array().cast(str_array)).alias("competencyAreaRefId"),
+                    F.coalesce(F.col("competencyThemeRefId").cast(str_array), F.array().cast(str_array)).alias("competencyThemeRefId"),
+                    F.coalesce(F.col("competencySubThemeRefId").cast(str_array), F.array().cast(str_array)).alias("competencySubThemeRefId"),
+                    F.col("courseName")
+                ) \
+                .dropDuplicates(["courseID"])
+
+            cbp_details = cbp_details.select(
+                F.col("courseID"),
+                F.col("competencyAreaRefId").cast(str_array).alias("competencyAreaRefId"),
+                F.col("competencyThemeRefId").cast(str_array).alias("competencyThemeRefId"),
+                F.col("competencySubThemeRefId").cast(str_array).alias("competencySubThemeRefId"),
+                F.col("courseName")
+            ).unionByName(external_cbp)
+
             #explode area, theme and sub theme separately
             area_exploded = cbp_details.select(
-                F.col("courseID"), 
+                F.col("courseID"),
                 F.expr("posexplode_outer(competencyAreaRefId) as (pos, competency_area_id)")
             ).repartition(F.col("courseID"))
-            
+
             theme_exploded = cbp_details.select(
-                F.col("courseID"), 
+                F.col("courseID"),
                 F.expr("posexplode_outer(competencyThemeRefId) as (pos, competency_theme_id)")
             ).repartition(F.col("courseID"))
-            
+
             sub_theme_exploded = cbp_details.select(
-                F.col("courseID"), 
+                F.col("courseID"),
                 F.expr("posexplode_outer(competencySubThemeRefId) as (pos, competency_sub_theme_id)")
             ).repartition(F.col("courseID"))
-            
+
             # Joining area, theme and subtheme based on position
             competency_joined_df = area_exploded.join(theme_exploded, ["courseID", "pos"]) \
                 .join(sub_theme_exploded, ["courseID", "pos"])
-            
+
             # joining with cbp_details for getting courses with no competencies mapped to it
             competency_content_mapping_df = cbp_details \
                 .join(competency_joined_df, ["courseID"], "left") \
                 .dropDuplicates(["courseID", "competency_area_id", "competency_theme_id", "competency_sub_theme_id"])
-            
+
             content_mapping_df = competency_content_mapping_df \
                 .withColumn("data_last_generated_on", F.lit(self.current_date_time())) \
                 .select(
-                    F.col("courseID").alias("course_id"), 
-                    F.col("competency_area_id"), 
-                    F.col("competency_theme_id"), 
-                    F.col("competency_sub_theme_id"), 
+                    F.col("courseID").alias("course_id"),
+                    F.col("competency_area_id"),
+                    F.col("competency_theme_id"),
+                    F.col("competency_sub_theme_id"),
                     F.col("data_last_generated_on")
                 )
 
@@ -172,16 +193,16 @@ class KCMModel:
 
             # Parse the JSON column (ONLY ONCE)
             kcmv6 = kcmv6.withColumn(
-                "hierarchy_parsed", 
+                "hierarchy_parsed",
                 F.from_json(F.col("hierarchy"), hierarchy_schema)
             )
 
             # Process area data (using hierarchy_parsed)
             kcm_area = kcmv6.withColumn(
-                "competencyAreaData", 
+                "competencyAreaData",
                 F.col("hierarchy_parsed.categories")[0]
             ).withColumn(
-                "termsExploded", 
+                "termsExploded",
                 F.explode(F.col("competencyAreaData.terms"))
             ).withColumn(
                 "associatedTheme",
@@ -196,10 +217,10 @@ class KCMModel:
 
             # Process theme data (using hierarchy_parsed)
             kcm_theme = kcmv6.withColumn(
-                "competencyThemeData", 
+                "competencyThemeData",
                 F.col("hierarchy_parsed.categories")[1]
             ).withColumn(
-                "termsExploded", 
+                "termsExploded",
                 F.explode(F.col("competencyThemeData.terms"))
             ).withColumn(
                 "associatedSubTheme",
@@ -277,30 +298,30 @@ class KCMModel:
                 ) \
                 .orderBy("content_id") \
                 .distinct()
-            
+
             temp_dir = f"{report_path_content_competency_mapping}/{file_name}_temp"
             competency_reporting.coalesce(1).write \
                 .mode("overwrite") \
                 .option("header", "true") \
                 .csv(temp_dir)
-            
+
             # Move the part file to the desired filename
             import os
             import glob
             import shutil
-            
+
             # Find the part file
             part_files = glob.glob(f"{temp_dir}/part-*.csv")
             if part_files:
                 part_file = part_files[0]
                 final_path = f"{report_path_content_competency_mapping}/{file_name}"
-                
+
                 # Create the directory if it doesn't exist
                 os.makedirs(report_path_content_competency_mapping, exist_ok=True)
-                
+
                 # Copy the part file to the final location with desired name
                 shutil.copy2(part_file, final_path)
-                
+
                 # Clean up the temporary directory
                 shutil.rmtree(temp_dir)
                 print(f"CSV file created successfully: {final_path}")
@@ -309,12 +330,12 @@ class KCMModel:
         except Exception as e:
             print(f"Error occurred during KCMModel processing: {str(e)}")
             sys.exit(1)
-    
+
     @staticmethod
     def get_kcm_schema():
         """Returns the schema for KCM data"""
         from pyspark.sql.types import StructType, StructField, StringType, ArrayType
-        
+
         return StructType([
             StructField("categories", ArrayType(
                 StructType([
@@ -332,20 +353,20 @@ class KCMModel:
                                     StructField("description", StringType(), False),
                                     StructField("refId", StringType(), False),
                                     StructField("category", StringType(), False)
-                                ]), 
+                                ]),
                                 False
                             ))
-                        ]), 
+                        ]),
                         False
                     ))
                 ]),
                 False
             ))
         ])
-    
+
 def main():
     spark = SparkSession.builder.appName("KCM Model").getOrCreate()
-    
+
     # Create model instance
     start_time = datetime.now()
     print(f"[START] KCMModel processing started at: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")

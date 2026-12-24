@@ -17,21 +17,21 @@ def esContentDataFrame(
     return spark.read.parquet(ParquetFileConstants.ESCONTENT_PARQUET_FILE)
 
 def preComputeAllCourseProgramESDataFrame(spark: SparkSession) -> DataFrame:
-  
+
     contentDF = esContentDataFrame(spark) \
         .withColumn("courseOrgID", explode_outer(col("createdFor"))) \
         .withColumn("contentLanguage", explode_outer(col("language"))) \
         .withColumn("contentCreator", explode_outer(col("organisation"))) \
-        .withColumn("competencyAreaRefId", 
-                   F.when(F.col("competencies_v6").isNotNull(), 
+        .withColumn("competencyAreaRefId",
+                   F.when(F.col("competencies_v6").isNotNull(),
                          F.col("competencies_v6")["competencyAreaRefId"])
                    .otherwise(F.array())) \
-        .withColumn("competencyThemeRefId", 
-                   F.when(F.col("competencies_v6").isNotNull(), 
+        .withColumn("competencyThemeRefId",
+                   F.when(F.col("competencies_v6").isNotNull(),
                          F.col("competencies_v6")["competencyThemeRefId"])
                    .otherwise(F.array())) \
-        .withColumn("competencySubThemeRefId", 
-                   F.when(F.col("competencies_v6").isNotNull(), 
+        .withColumn("competencySubThemeRefId",
+                   F.when(F.col("competencies_v6").isNotNull(),
                          F.col("competencies_v6")["competencySubThemeRefId"])
                    .otherwise(F.array())) \
         .select(
@@ -60,7 +60,7 @@ def preComputeAllCourseProgramESDataFrame(spark: SparkSession) -> DataFrame:
         .dropDuplicates(["courseID", "category"]) \
         .fillna(0.0, subset=["courseDuration"]) \
         .fillna(0, subset=["courseResourceCount"])
-        
+
     exportDFToParquet(contentDF,ParquetFileConstants.ALL_COURSE_PROGRAM_COMPUTED_PARQUET_FILE)
 
 def preComputeRatingAndSummaryDataFrame(spark):
@@ -81,14 +81,14 @@ def preComputeRatingAndSummaryDataFrame(spark):
         ) \
         .withColumn("categoryLower", lower(col("categoryLower"))) \
         .dropDuplicates(["courseID", "categoryLower"])
-    
+
     exportDFToParquet(ratingSummaryDF,ParquetFileConstants.RATING_SUMMARY_COMPUTED_PARQUET_FILE)
 
     ratingRawDF = spark.read.parquet(ParquetFileConstants.RATING_PARQUET_FILE)
     ratingDF = ratingRawDF \
         .select(
             col("activityid").alias("courseID"),
-            col("userid").alias("userID"), 
+            col("userid").alias("userID"),
             col("rating").alias("userRating"),
             col("activitytype").alias("cbpType"),
             col("createdon").alias("createdOn")
@@ -107,10 +107,10 @@ def preComputeRatingAndSummaryDataFrame(spark):
     exportDFToParquet(contentRating,ParquetFileConstants.CONTENT_RATING_COMPUTED_PARQUET_FILE)
 
 def preComputeContentDataFrame(spark: SparkSession):
-    contentRatingDF=spark.read.parquet(ParquetFileConstants.CONTENT_RATING_COMPUTED_PARQUET_FILE)    
+    contentRatingDF=spark.read.parquet(ParquetFileConstants.CONTENT_RATING_COMPUTED_PARQUET_FILE)
     contentWithRatingDF=spark.read.parquet(ParquetFileConstants.ALL_COURSE_PROGRAM_COMPUTED_PARQUET_FILE).join(
         contentRatingDF,"courseID","left").drop(contentRatingDF["courseID"])
-    
+
     orgDF=spark.read.parquet(ParquetFileConstants.ORG_COMPUTED_PARQUET_FILE).select(
       col("orgID").alias("courseOrgID"),
       col("orgName").alias("courseOrgName"),
@@ -119,14 +119,25 @@ def preComputeContentDataFrame(spark: SparkSession):
 
     contentWithOrgRatingDF=contentWithRatingDF.join(orgDF, contentWithRatingDF["courseOrgID"] == orgDF["courseOrgID"], "left") \
         .drop(orgDF["courseOrgID"]) \
-        
+
     exportDFToParquet(contentWithOrgRatingDF,ParquetFileConstants.CONTENT_COMPUTED_PARQUET_FILE)
 
 
+EXTERNAL_COMPETENCIES_V6_SCHEMA = ("array<struct<competencyAreaRefId:string,"
+                                   "competencyThemeRefId:string,"
+                                   "competencySubThemeRefId:string>>")
+
 def preComputeExternalContentDataFrame(spark) -> DataFrame:
+        # competencies_v6 only (v5 ignored). Parsed straight from cios_data so it does not depend on
+        # schemas.cios_data_schema. Content without v6 gets empty arrays (kept, with no competencies).
+        competencies_v6 = F.coalesce(
+            from_json(F.get_json_object(col("cios_data"), "$.content.competencies_v6"),
+                      EXTERNAL_COMPETENCIES_V6_SCHEMA),
+            F.array().cast(EXTERNAL_COMPETENCIES_V6_SCHEMA))
         df = (
             spark.read.parquet(ParquetFileConstants.EXTERNAL_CONTENT_PARQUET_FILE)
             .withColumn("parsed_data", from_json(col("cios_data"), schemas.cios_data_schema))
+            .withColumn("competencies_v6", competencies_v6)
             .withColumnRenamed("courseid", "content_id")
             .select(
                 col("content_id"),
@@ -137,7 +148,11 @@ def preComputeExternalContentDataFrame(spark) -> DataFrame:
                 col("parsed_data.content.contentPartner.contentPartnerName").alias("courseOrgName"),
                 col("parsed_data.content.badgeDetails_v1").alias("badge"),
                 lit("External Content").alias("category"),
-                lit("LIVE").alias("courseStatus")
+                lit("LIVE").alias("courseStatus"),
+                # new columns, added at the end; same position in each array = one area/theme/sub-theme set
+                col("competencies_v6.competencyAreaRefId").alias("competencyAreaRefId"),
+                col("competencies_v6.competencyThemeRefId").alias("competencyThemeRefId"),
+                col("competencies_v6.competencySubThemeRefId").alias("competencySubThemeRefId")
             )
         )
         exportDFToParquet(df,ParquetFileConstants.EXTERNAL_CONTENT_COMPUTED_PARQUET_FILE)
@@ -318,52 +333,52 @@ def duration_format(df, in_col, out_col=None):
     )
 
 def allCourseProgramDetailsWithCompetenciesJsonDataFrame(
-    allCourseProgramESDF: DataFrame, 
-    hierarchyDF: DataFrame, 
-    orgDF: DataFrame, 
+    allCourseProgramESDF: DataFrame,
+    hierarchyDF: DataFrame,
+    orgDF: DataFrame,
 ) -> DataFrame:
     # Add hierarchy column with competencies
     df = addHierarchyColumn(
-        allCourseProgramESDF, 
-        hierarchyDF, 
-        "courseID", 
-        "data", 
+        allCourseProgramESDF,
+        hierarchyDF,
+        "courseID",
+        "data",
         competencies=True
     ).withColumn("competenciesJson", col("data.competencies_v3"))
-    
+
     # Add course organization details and clean up
     courseOrgDetailsDF = addCourseOrgDetails(df, orgDF) \
         .fillna(0.0, subset=["courseDuration"]) \
         .fillna(0, subset=["courseResourceCount"]) \
         .drop("data")
-    
+
     return courseOrgDetailsDF
 
 def addHierarchyColumn(
-    df: DataFrame, 
-    hierarchyDF: DataFrame, 
-    idCol: str, 
+    df: DataFrame,
+    hierarchyDF: DataFrame,
+    idCol: str,
     asCol: str,
-    children: bool = False, 
-    competencies: bool = False, 
+    children: bool = False,
+    competencies: bool = False,
     l2Children: bool = False,
 ) -> DataFrame:
     # Get the hierarchy schema based on the flags
     hierarchySchema = schemas.make_hierarchy_schema(children, competencies, l2Children)
-    
+
     result_df = df.join(
-        hierarchyDF, 
-        df[idCol] == hierarchyDF["identifier"], 
+        hierarchyDF,
+        df[idCol] == hierarchyDF["identifier"],
         "left"
     ) \
     .fillna("{}", subset=["hierarchy"]) \
     .withColumn(asCol, from_json(col("hierarchy"), hierarchySchema)) \
     .drop("hierarchy")
-    
+
     return result_df
 
 def addCourseOrgDetails(
-    courseDF: DataFrame, 
+    courseDF: DataFrame,
     orgDF: DataFrame
 ) -> DataFrame:
     # Prepare organization DataFrame with renamed columns
@@ -373,20 +388,20 @@ def addCourseOrgDetails(
         col("orgStatus").alias("courseOrgStatus")
     )
     df = courseDF.join(joinOrgDF, ["courseOrgID"], "left")
-    
+
     return df
 
 def preComputeContentWarehouseData(spark):
     """
-    Generate ONLY content warehouse data 
+    Generate ONLY content warehouse data
     Removes dependency on full course report job
     """
     try:
         currentDateTime = date_format(current_timestamp(), ParquetFileConstants.DATE_TIME_WITH_AMPM_FORMAT)
         primary_categories = ["Course", "Program", "Blended Program", "CuratedCollections", "Curated Program"]
-        
+
         print("Starting Content Warehouse Data Generation...")
-        
+
         # Load required data
         print("Loading platform data...")
         allCourseProgramDetailsDF = spark.read.parquet(ParquetFileConstants.CONTENT_COMPUTED_PARQUET_FILE).filter(col("category").isin(primary_categories))
@@ -394,11 +409,11 @@ def preComputeContentWarehouseData(spark):
                               .select("identifier", "root_content_id", "parent_id", "mimeType"))
         enrolmentDF = spark.read.parquet(ParquetFileConstants.ENROLMENT_COMPUTED_PARQUET_FILE)
         courseBatchDF = spark.read.parquet(ParquetFileConstants.BATCH_SELECT_PARQUET_FILE)
-        
+
         print("Loading marketplace data...")
         marketPlaceEnrolmentsDF = spark.read.parquet(ParquetFileConstants.EXTERNAL_ENROLMENT_COMPUTED_PARQUET_FILE)
         marketPlaceContentsDF = spark.read.parquet(ParquetFileConstants.EXTERNAL_CONTENT_COMPUTED_PARQUET_FILE)
-        
+
         # Process Platform Content Data
         print("Processing platform course progress and enrollments...")
         courseResCountDF = allCourseProgramDetailsDF.select("courseID", "courseResourceCount")
@@ -430,8 +445,8 @@ def preComputeContentWarehouseData(spark):
                     .select("courseID")
                     .join(courseBatchDF, ["courseID"], "inner")
                     .select("courseID", "batchID", "courseBatchName", "courseBatchStartDate", "courseBatchEndDate")
-                ), 
-                ["courseID"], 
+                ),
+                ["courseID"],
                 "left"
             )
 
@@ -447,7 +462,7 @@ def preComputeContentWarehouseData(spark):
         # Process Marketplace Content Data
         print("Processing marketplace course data...")
         marketPlaceEnrolmentsAggDF = marketPlaceEnrolmentsDF \
-            .withColumn("issuedCertificateCountPerContent", 
+            .withColumn("issuedCertificateCountPerContent",
                         when(size(col("issued_certificates")) > 0, lit(1)).otherwise(lit(0))) \
             .groupBy("content_id") \
             .agg(
@@ -497,7 +512,7 @@ def preComputeContentWarehouseData(spark):
                 col("courseID").alias("content_id"),
                 col("courseOrgID").alias("content_provider_id"),
                 when(
-                    col("courseOrgName").isNotNull() & 
+                    col("courseOrgName").isNotNull() &
                     (col("courseOrgName") != "") &
                     (col("courseOrgName") != " "),
                     col("courseOrgName")
@@ -551,7 +566,7 @@ def preComputeContentWarehouseData(spark):
         # Combine Platform and Marketplace Data & Write to Warehouse
         print("Writing content warehouse data...")
         df_warehouse = platformContentWarehouseDF.union(marketPlaceContentWarehouseDF)
-        exportDFToParquet(df_warehouse, ParquetFileConstants.CONTENT_WAREHOUSE_COMPUTED_PARQUET_FILE)
+        exportDFToParquet(df_warehouse.coalesce(1), ParquetFileConstants.CONTENT_WAREHOUSE_COMPUTED_PARQUET_FILE)
 
     except Exception as e:
         print(f"Content warehouse data generation error: {str(e)}")
@@ -563,38 +578,38 @@ def writeWarehouseParquetFiles(spark, config):
     This can be decoupled and run as a separate job if needed
     """
     try:
-        print("📦 Writing parquet files to warehouse...")
-        
+        print("\U0001f4e6 Writing parquet files to warehouse...")
+
         output_path = getattr(config, 'baseCachePath', '/home/analytics/pyspark/data-res/pq_files/cache_pq/')
         warehouse_path = config.warehouseReportDir
-        
+
         # Read and write org hierarchy
         org_hierarchy = spark.read.parquet(f"{output_path}/orgHierarchy") \
             .withColumn("mdo_created_on", to_date(col("mdo_created_on")).cast("string"))
-        
-        org_hierarchy.write.mode("overwrite").option("compression", "snappy").parquet(
+
+        org_hierarchy.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
             f"{warehouse_path}/{config.dwOrgTable}")
-        print(f"✓ Written: {warehouse_path}/{config.dwOrgTable}")
-        
+        print(f"\u2713 Written: {warehouse_path}/{config.dwOrgTable}")
+
         # Read and write events
         events = spark.read.parquet(f"{output_path}/eventDetails") \
             .select("event_id", "event_name", "event_provider_mdo_id", "event_start_datetime",
-                    F.col("duration").cast("string").alias("duration"), "event_status", "event_type", 
+                    F.col("duration").cast("string").alias("duration"), "event_status", "event_type",
                     "presenters", "video_link", "recording_link","event_tag","speaker_id", "speaker_name",F.col("typeofEvent").alias("type_of_event"),
                     F.col("maxEnrolments").alias("max_enrolments"), F.col("meetingAgenda").alias("meeting_agenda"),
-                    F.col("recordedMediaLink").alias("recorded_media_link"), 
-                    F.col("noOfAttendes").alias("no_of_attendes"),F.col("eventDuration").alias("event_duration"), 
+                    F.col("recordedMediaLink").alias("recorded_media_link"),
+                    F.col("noOfAttendes").alias("no_of_attendes"),F.col("eventDuration").alias("event_duration"),
                     F.col("meetingSummary").alias("meeting_summary"), F.col("courseLinked").alias("course_linked")
     )
- 
-        
-        events.write.mode("overwrite").option("compression", "snappy").parquet(
+
+
+        events.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
             f"{warehouse_path}/event_details")
-        print(f"✓ Written: {warehouse_path}/event_details")
-        
+        print(f"\u2713 Written: {warehouse_path}/event_details")
+
         # Read and process event enrollments with karma points
         eventEnrolmentsDF = spark.read.parquet(f"{output_path}/eventEnrolmentDetails")
-        
+
         karmaPointsData = spark.read.parquet(f"{output_path}/userKarmaPoints") \
             .select(F.col("userid").alias("user_id"),
                     F.col("context_id").alias("event_id"),
@@ -603,15 +618,14 @@ def writeWarehouseParquetFiles(spark, config):
                         F.when(F.col("points").cast("int").isNotNull(), F.col("points").cast("int")).otherwise(F.lit(0))) \
             .groupBy("user_id", "event_id") \
             .agg(F.sum("points").alias("karma_points"))
-        
+
         eventsEnrolmentDataDFWithKarmaPoints = eventEnrolmentsDF.join(karmaPointsData, ["user_id", "event_id"], "left")
-        
-        eventsEnrolmentDataDFWithKarmaPoints.write.mode("overwrite").option("compression", "snappy").parquet(
+
+        eventsEnrolmentDataDFWithKarmaPoints.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
             f"{warehouse_path}/event_enrolment_details")
-        print(f"✓ Written: {warehouse_path}/event_enrolment_details")
-        
-        print("✅ All parquet files written successfully!")
-        
+        print(f"\u2713 Written: {warehouse_path}/event_enrolment_details")
+
+        print("\u2705 All parquet files written successfully!")
+
     except Exception as e:
-        print(f"❌ Error writing parquet files: {str(e)}")
-        raise
+        print(f"\u274c Error writing parquet files: {str(e)}")
